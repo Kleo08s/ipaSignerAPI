@@ -18,7 +18,7 @@ Signing is done by [zsign](https://github.com/zhlynn/zsign), which is compiled i
 
 ## Requirements
 
-- Docker and Docker Compose (recommended), or Node.js 18+ with [zsign](https://github.com/zhlynn/zsign) and `openssl` installed
+- Docker and Docker Compose (recommended), or Node.js 22.23.4+, 24.22.1+, or 26.12.1+ with [zsign](https://github.com/zhlynn/zsign) and `openssl` installed
 - A domain with **valid HTTPS**: iOS refuses OTA installation from non-HTTPS URLs or invalid certificates
 
 ## Quick start (Docker Compose)
