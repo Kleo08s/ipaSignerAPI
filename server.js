@@ -12,6 +12,7 @@ const { Transform, pipeline } = require('node:stream');
 const fs = require('node:fs');
 const fsp = fs.promises;
 const path = require('node:path');
+const { checkP12, changeP12Password, verifyP12 } = require('./lib/p12');
 
 // ---------------------------------------------------------------------------
 // Configurazione (da .env)
@@ -37,7 +38,7 @@ const CLEANUP_MS = envNumber('CLEANUP_MINUTES', 60) * 60 * 1000;
 // Numero di proxy davanti all'app (serve per leggere l'IP reale del client). 0 = nessuno.
 const TRUST_PROXY = envNumber('TRUST_PROXY', 1, true);
 
-// Rate limiting su /sign. Un valore MAX uguale a 0 disattiva quel limite.
+// Rate limiting su /sign e /p12/change-password. Un valore MAX uguale a 0 disattiva quel limite.
 const RATE = {
   ipMax: envNumber('RATE_LIMIT_IP_MAX', 10, true),
   ipWindowMs: envNumber('RATE_LIMIT_IP_WINDOW_MINUTES', 60) * 60 * 1000,
@@ -127,6 +128,11 @@ const upload = multer({
   { name: 'p12', maxCount: 1 },
 ]);
 
+const uploadP12 = multer({
+  storage: new LimitedDiskStorage(),
+  limits: { files: 1, fields: 2, fieldSize: 64 * 1024 },
+}).single('p12');
+
 // ---------------------------------------------------------------------------
 // Firma con zsign
 // ---------------------------------------------------------------------------
@@ -144,61 +150,6 @@ function runZsign({ input, p12, password, mobileprovision, output }) {
       resolve();
     });
   });
-}
-
-// ---------------------------------------------------------------------------
-// Verifica del p12 (password corretta, cifrari legacy) prima di firmare
-// ---------------------------------------------------------------------------
-// La password viene passata a openssl via variabile d'ambiente, non come argomento.
-function openssl(args, password) {
-  return new Promise((resolve) => {
-    execFile(
-      'openssl',
-      args,
-      { env: { ...process.env, P12_PASS: password }, timeout: 30 * 1000, maxBuffer: MB },
-      (err, _stdout, stderr) => resolve({ ok: !err, missing: err?.code === 'ENOENT', stderr: String(stderr || '') })
-    );
-  });
-}
-
-const WRONG_PASSWORD = 'P12 password wrong (or the file is corrupted)';
-const isMacFailure = (stderr) => /mac verify failure/i.test(stderr);
-
-// Ritorna il percorso del p12 da usare per la firma (originale o convertito in formato moderno).
-async function checkP12(p12Path, password, jobDir) {
-  const base = ['pkcs12', '-in', p12Path, '-nokeys', '-noout', '-passin', 'env:P12_PASS'];
-
-  let r = await openssl(base, password);
-  if (r.missing) return p12Path; // openssl non installato: lascio decidere a zsign
-  if (r.ok) return p12Path;
-  if (isMacFailure(r.stderr)) throw httpError(400, WRONG_PASSWORD);
-
-  // Probabile p12 con cifrari vecchi (RC2/3DES) non supportati da OpenSSL 3: riprovo in modalità legacy
-  r = await openssl([...base, '-legacy'], password);
-  if (!r.ok) {
-    if (isMacFailure(r.stderr)) throw httpError(400, WRONG_PASSWORD);
-    throw httpError(400, `p12 file unreadable: ${r.stderr.trim().slice(-300)}`);
-  }
-
-  // Lo converto in un p12 moderno, che zsign riesce a leggere
-  const pem = path.join(jobDir, 'tmp.pem');
-  const modern = path.join(jobDir, 'cert-modern.p12');
-  try {
-    const a = await openssl(
-      ['pkcs12', '-in', p12Path, '-legacy', '-nodes', '-passin', 'env:P12_PASS', '-out', pem],
-      password
-    );
-    if (!a.ok) throw httpError(400, `p12 conversion failed: ${a.stderr.trim().slice(-300)}`);
-
-    const b = await openssl(
-      ['pkcs12', '-export', '-in', pem, '-out', modern, '-passout', 'env:P12_PASS'],
-      password
-    );
-    if (!b.ok) throw httpError(400, `p12 conversion failed: ${b.stderr.trim().slice(-300)}`);
-  } finally {
-    await fsp.rm(pem, { force: true }); // contiene la chiave privata in chiaro
-  }
-  return modern;
 }
 
 // ---------------------------------------------------------------------------
@@ -381,7 +332,7 @@ async function prepareJob(req, _res, next) {
   try {
     req.jobId = randomUUID();
     req.jobDir = jobDirOf(req.jobId);
-    await fsp.mkdir(req.jobDir, { recursive: true });
+    await fsp.mkdir(req.jobDir, { recursive: true, mode: 0o700 });
     next();
   } catch (e) {
     next(e);
@@ -447,6 +398,56 @@ app.post('/sign', ipLimiter, globalLimiter, prepareJob, upload, async (req, res,
   }
 });
 
+app.post('/p12/change-password', ipLimiter, globalLimiter, prepareJob, uploadP12, async (req, res, next) => {
+  const { jobId, jobDir } = req;
+  try {
+    if (!req.file) throw httpError(400, 'Missing field: p12');
+    if (!req.file.originalname.toLowerCase().endsWith(EXTENSIONS.p12)) {
+      throw httpError(400, `The file "p12" needs to have the extension ${EXTENSIONS.p12}`);
+    }
+
+    const password = req.body?.password ?? '';
+    const newPassword = req.body?.newPassword;
+    if (typeof password !== 'string' || password.includes('\0')) {
+      throw httpError(400, 'Invalid password');
+    }
+    if (typeof newPassword !== 'string' || newPassword.length === 0 || newPassword.includes('\0')) {
+      throw httpError(400, 'A non-empty newPassword is required');
+    }
+
+    const changedPath = await changeP12Password(req.file.path, password, newPassword, jobDir);
+    res.download(changedPath, 'cert.p12', (err) => {
+      removeJob(jobId).then(() => {
+        if (err) next(err);
+      });
+    });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/p12/verify', ipLimiter, globalLimiter, prepareJob, uploadP12, async (req, res, next) => {
+  const { jobId, jobDir } = req;
+  try {
+    if (!req.file) throw httpError(400, 'Missing field: p12');
+    if (!req.file.originalname.toLowerCase().endsWith(EXTENSIONS.p12)) {
+      throw httpError(400, `The file "p12" needs to have the extension ${EXTENSIONS.p12}`);
+    }
+
+    const password = req.body?.password ?? '';
+    if (typeof password !== 'string' || password.includes('\0')) {
+      throw httpError(400, 'Invalid password');
+    }
+
+    const valid = await verifyP12(req.file.path, password);
+    await removeJob(jobId);
+    req.jobDone = true;
+    res.json({ valid });
+  } catch (e) {
+    next(e);
+  }
+});
+
 // Carica un job solo se esiste e non è scaduto
 async function requireJob(req, res, next) {
   const id = req.params.id;
@@ -493,6 +494,8 @@ app.get('/install/:id', requireJob, (req, res) => {
 // eslint-disable-next-line no-unused-vars
 app.use(async (err, req, res, _next) => {
   if (req.jobId && !req.jobDone) await removeJob(req.jobId);
+
+  if (res.headersSent) return _next(err);
 
   let status = err.status || 500;
   let message = err.message || 'Internal error';

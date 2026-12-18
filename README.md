@@ -15,6 +15,8 @@ Signing is done by [zsign](https://github.com/zhlynn/zsign), which is compiled i
 - Separate size limits for the IPA, the `.mobileprovision` and the `.p12`
 - Rate limiting per IP and globally
 - The p12 is checked before signing, with a clear error if the password is wrong, and p12 files using old ciphers are converted automatically
+- `POST /p12/change-password` validates the current p12 password and returns a copy protected by a new password
+- `POST /p12/verify` checks a p12 password without modifying the certificate
 
 ## Requirements
 
@@ -57,9 +59,9 @@ npm start
 | `MAX_MOBILEPROVISION_MB` | `1` | Maximum size of the `.mobileprovision` (MB) |
 | `MAX_P12_MB` | `1` | Maximum size of the `.p12` (MB) |
 | `CLEANUP_MINUTES` | `60` | Minutes after which all files of a job are deleted |
-| `RATE_LIMIT_IP_MAX` | `10` | Maximum requests to `/sign` per IP in the window (0 = disabled) |
+| `RATE_LIMIT_IP_MAX` | `10` | Maximum requests to `/sign` and `/p12/change-password` per IP in the window (0 = disabled) |
 | `RATE_LIMIT_IP_WINDOW_MINUTES` | `60` | Per-IP limit window (minutes) |
-| `RATE_LIMIT_GLOBAL_MAX` | `100` | Maximum total requests to `/sign` in the window (0 = disabled) |
+| `RATE_LIMIT_GLOBAL_MAX` | `100` | Maximum total requests to `/sign` and `/p12/change-password` in the window (0 = disabled) |
 | `RATE_LIMIT_GLOBAL_WINDOW_MINUTES` | `60` | Global limit window (minutes) |
 | `TRUST_PROXY` | `1` | Number of proxies in front of the app, used to read the real client IP (0 = none) |
 | `PORT` | `3000` | Server port |
@@ -69,65 +71,13 @@ npm start
 > **Be careful with `TRUST_PROXY`**: if it is wrong, behind a reverse proxy every user appears to have the same IP (so the per-IP limit triggers for everyone at once), or the IP can be spoofed through `X-Forwarded-For`. With two proxy layers (e.g. a tunnel plus a reverse proxy) set it to `2`.
 
 ## API
-
-### `POST /sign`
-
-`multipart/form-data` form with these fields:
-
-| Field | Type | Description |
-|---|---|---|
-| `ipa` | file | The app to sign (`.ipa`) |
-| `mobileprovision` | file | The provisioning profile (`.mobileprovision`) |
-| `p12` | file | The certificate (`.p12`) |
-| `password` | text | Password of the `.p12` |
-
-```bash
-curl -X POST https://sign.example.com/sign \
-  -F ipa=@app.ipa \
-  -F mobileprovision=@profile.mobileprovision \
-  -F p12=@cert.p12 \
-  -F 'password=your-password'
-```
-
-`200` response:
-
-```json
-{
-  "id": "0b6c0d3e-....",
-  "installUrl": "itms-services://?action=download-manifest&url=https%3A%2F%2Fsign.example.com%2Fmanifest%2F0b6c0d3e-....plist",
-  "installPage": "https://sign.example.com/install/0b6c0d3e-....",
-  "manifestUrl": "https://sign.example.com/manifest/0b6c0d3e-....plist",
-  "ipaUrl": "https://sign.example.com/files/0b6c0d3e-..../signed.ipa",
-  "expiresAt": "2026-11-22T15:00:00.000Z"
-}
-```
-
-Open `installPage` (or `installUrl`) in Safari on an iPhone or iPad to install the app.
-
-Errors (`{"error": "..."}`):
-
-| Code | Cause |
-|---|---|
-| `400` | Missing field, wrong extension, invalid IPA, wrong p12 password or unreadable p12 |
-| `413` | A file exceeds the configured limit |
-| `422` | Signing failed (the message contains zsign's output) |
-| `429` | Rate limit exceeded (per IP or global) |
-
-### Other endpoints
-
-| Method | Path | Description |
-|---|---|---|
-| `GET` | `/install/:id` | Page with the install button |
-| `GET` | `/manifest/:id.plist` | OTA manifest used by iOS |
-| `GET` | `/files/:id/signed.ipa` | Download the signed IPA |
-| `GET` | `/health` | Healthcheck |
-
-The `id` values are random UUIDs; after `CLEANUP_MINUTES` the endpoints return `404`.
+Read [API.md](API.md) for info and endpoints.
 
 ## Security
 
 - **There is no authentication.** If the service is public, anyone can sign using their own certificates and use up your bandwidth and disk. Use the limits in `.env` and, if needed, put it behind a reverse proxy with authentication or a token.
 - The `.p12` and the profile stay on disk until the job expires (`CLEANUP_MINUTES`).
+- The P12 endpoints are unauthenticated; protect the service with a reverse proxy if it is publicly reachable.
 - The p12 password is passed to zsign as an argument (briefly visible in the server's process list) and to openssl through an environment variable.
 - Never commit your `.env` file.
 
