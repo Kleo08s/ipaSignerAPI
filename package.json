@@ -16,7 +16,7 @@
     "express": "^4.21.2",
     "express-rate-limit": "^8.7.6",
     "multer": "^2.0.2",
-    "plist": "^3.1.0",
+    "plist": "^5.2.2",
     "yauzl": "^3.2.0"
   }
 }
